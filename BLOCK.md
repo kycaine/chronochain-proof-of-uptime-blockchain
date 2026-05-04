@@ -1,17 +1,3 @@
-# BLOCK STRUCTURE (UNFINISHED)
-
-Block Header
-- version
-- height
-- prev_hash
-- merkle_root
-- timestamp
-- validator_id
-- signature
-
-Block Body
-- transactions []Transaction
-
 # ChronoChain – Block Data Structure
 
 **Source:** `internal/blockchain/core/block.go`  
@@ -29,6 +15,46 @@ A block in ChronoChain consists of two parts: a **Header** that contains chain m
 ## Block Header
 
 The header is the canonical representation of a block's identity. Its SHA-256 hash serves as the block's unique ID and is referenced by the next block as `PrevHash`.
+
+> **Storage note:** The `BlockHeader` struct lives in memory during block processing. Before being stored to the blockchain or broadcast over P2P, it is serialized into binary format using `encoding/binary` (Big Endian). Binary is used — not JSON — to guarantee a deterministic byte sequence, which is required for consistent SHA-256 hashing across all nodes.
+
+### Go Struct
+
+```go
+// internal/blockchain/core/block.go
+
+// BlockHeader contains chain metadata and consensus-critical fields.
+// All data is processed as a Go struct in memory.
+// Before storage or P2P broadcast, it is serialized to binary via Serialize().
+type BlockHeader struct {
+    Version     uint32   // 4 bytes  — protocol version
+    Height      uint64   // 8 bytes  — block number in the chain
+    PrevHash    [32]byte // 32 bytes — SHA-256 hash of the previous block header
+    MerkleRoot  [32]byte // 32 bytes — Merkle root of all transactions in this block
+    Timestamp   int64    // 8 bytes  — Unix timestamp (seconds) at block assembly time
+    ValidatorID string   // variable — NodeID of the validator that produced this block
+    Signature   []byte   // variable — Ed25519 signature over the block hash (excluded from hashing)
+}
+```
+
+### Binary Layout (wire format)
+
+Once serialized, the header fields are written in this exact order using Big Endian byte order:
+
+```
+Offset   Size      Field
+0        4 bytes   Version
+4        8 bytes   Height
+12       32 bytes  PrevHash
+44       32 bytes  MerkleRoot
+76       8 bytes   Timestamp
+84       4 bytes   len(ValidatorID)   ← length prefix
+88       variable  ValidatorID        ← raw UTF-8 bytes
++0       4 bytes   len(Signature)     ← length prefix
++4       variable  Signature          ← raw bytes
+```
+
+Variable-length fields (`ValidatorID`, `Signature`) are prefixed with their length as `uint32` so the deserializer knows how many bytes to read.
 
 | Field | Type | Description |
 |---|---|---|
@@ -60,7 +86,27 @@ Peers verify the signature using the validator's public key, retrieved from the 
 
 ## Block Body
 
-The body carries the ordered list of transactions included in this block.
+The body carries the ordered list of transactions included in this block. Like the header, the body is held as a Go struct in memory and serialized to binary before storage or broadcast.
+
+### Go Struct
+
+```go
+// internal/blockchain/core/block.go
+
+// BlockBody holds the transaction payload of a block.
+// Serialized to binary alongside the BlockHeader when stored or sent over P2P.
+type BlockBody struct {
+    TxCount      uint32        // 4 bytes — number of transactions in this block
+    Transactions []Transaction // variable — ordered list of transactions from the tx-pool
+}
+
+// Block is the complete unit stored on the blockchain.
+// In memory: Go struct. At rest / in transit: binary-encoded bytes.
+type Block struct {
+    Header BlockHeader
+    Body   BlockBody
+}
+```
 
 | Field | Type | Description |
 |---|---|---|
@@ -83,6 +129,32 @@ If `TxCount` is odd, the last leaf is duplicated to complete the tree level.
 ## Transaction Structure
 
 Transactions are the atomic unit of state change in ChronoChain. Defined in `pkg/types`.
+
+### Go Struct
+
+```go
+// pkg/types/transaction.go
+
+// Address is a 20-byte identifier derived from an Ed25519 public key.
+// Address = SHA-256(PublicKey)[0:20]
+type Address [20]byte
+
+// Transaction represents a single token transfer.
+// Lives as a Go struct in memory (mempool, block body).
+// Serialized to binary before being included in a block's Merkle tree or stored on-chain.
+type Transaction struct {
+    TxID      [32]byte // 32 bytes — SHA-256 hash of the serialized tx (excluding TxID itself)
+    From      Address  // 20 bytes — sender's address
+    To        Address  // 20 bytes — recipient's address
+    Amount    []byte   // variable — big.Int bytes (token amount)
+    Fee       []byte   // variable — big.Int bytes (0.05% of Amount, goes to Re-Pool)
+    Nonce     uint64   // 8 bytes  — sender's tx counter, prevents replay attacks
+    Timestamp int64    // 8 bytes  — Unix timestamp when the transaction was created
+    Signature []byte   // variable — Ed25519 signature of TxID, signed by sender
+}
+```
+
+> **Note on `big.Int`:** `Amount` and `Fee` use `*big.Int` in application logic for arbitrary precision arithmetic. When serialized to binary, they are stored as raw bytes via `big.Int.Bytes()` with a `uint32` length prefix, identical to the variable-length pattern used in `BlockHeader`.
 
 | Field | Type | Description |
 |---|---|---|
